@@ -30,6 +30,7 @@ export function acceptDataTypeSource(
 
   // Normalize folded enum values and bounds before comparing preserved source.
   const normalized = context.split(standard);
+  if (preserved === standard) return standard;
   if (preserved !== undefined) {
     try {
       if (JSON.stringify(context.split(preserved)) === JSON.stringify(normalized)) return preserved;

@@ -42,6 +42,7 @@ export function joinDataType(type: SplitDataType): string {
 
 /** Project declarations against which standard or preserved type text is projected to TC6. */
 export class DataTypeContext {
+  private lookup: NamespaceContext | undefined;
   private readonly blockIds: ReadonlyMap<string, number>;
   private readonly interfaces: TypeTable;
 
@@ -71,6 +72,37 @@ export class DataTypeContext {
   split(source: string, legacyNames = false): SplitDataType {
     const { parsing } = this;
     const ast = parseType(parsing, source, legacyNames);
+    const type = this.projectType(source, ast, legacyNames);
+    // Slice initializer text by lexer spans, including CRLF sources.
+    const initialValue = ast.initializer
+      ? canonicalInitializer(source, ast.initializer, [], [], undefined, parsing)
+      : undefined;
+    return { name: ast.name.name, type, ...(initialValue === undefined ? {} : { initialValue }) };
+  }
+
+  private projectType(source: string, ast: DataTypeDeclaration, legacyNames: boolean): string {
+    const { parsing } = this;
+    if (
+      ast.stringLength === undefined &&
+      !ast.members &&
+      !ast.reference &&
+      !ast.array &&
+      !ast.values &&
+      !ast.subrange
+    ) {
+      // A simple alias only needs its target's qualified spelling in TC6.
+      const lookup = (this.lookup ??= new NamespaceContext([
+        ...this.declarations,
+        ...this.namespacePous,
+      ]));
+      const qualify = () => resolveNamespaces([ast], undefined, lookup);
+      const previous = lookup.declarations.get(ast.name.key);
+      // POU names follow data-type names in the namespace lookup.
+      if (previous && "body" in previous) qualify();
+      else lookup.withSource(ast, qualify);
+      return normalizeType(ast.typeName?.key ?? "INT");
+    }
+
     // Initializers do not change the TC6 base type. Resolve definitions separately
     // so an unresolved initializer can still be exchanged (ADR 0014/0015).
     // Resolving a preserved candidate must leave the standard declarations unchanged.
@@ -149,11 +181,7 @@ export class DataTypeContext {
         type = `${definition.base} (${definition.lower}..${definition.upper})`;
       else fail("project.invalid", `dataType/${ast.name.name}/baseType`);
     }
-    // Slice initializer text by lexer spans, including CRLF sources.
-    const initialValue = ast.initializer
-      ? canonicalInitializer(source, ast.initializer, [], [], undefined, parsing)
-      : undefined;
-    return { name: ast.name.name, type, ...(initialValue === undefined ? {} : { initialValue }) };
+    return type;
   }
 }
 
