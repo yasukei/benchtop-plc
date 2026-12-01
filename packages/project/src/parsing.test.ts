@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { parseDataType, parsePou, resolveNamespaces } from "@benchtop-plc/compiler";
+import {
+  parseDataType,
+  parsePou,
+  resolveDataTypes,
+  resolveNamespaces,
+} from "@benchtop-plc/compiler";
 import { readProject, writeProject, type Project } from "./index.js";
 
 vi.mock("@benchtop-plc/compiler", async (importOriginal) => {
@@ -8,6 +13,7 @@ vi.mock("@benchtop-plc/compiler", async (importOriginal) => {
     ...compiler,
     parsePou: vi.fn(compiler.parsePou),
     parseDataType: vi.fn(compiler.parseDataType),
+    resolveDataTypes: vi.fn(compiler.resolveDataTypes),
     resolveNamespaces: vi.fn(compiler.resolveNamespaces),
   };
 });
@@ -93,6 +99,25 @@ describe("project source processing cost", () => {
     expect(counts[1]!.readWalks).toBeLessThanOrEqual(2 * counts[0]!.readWalks);
   }, 30_000);
 
+  it("resolves each simple alias once per full type table", () => {
+    const input = project(0);
+    input.dataTypes = Array.from(
+      { length: 40 },
+      (_, index) => `TYPE Alias${index} : INT; END_TYPE`,
+    );
+    const declarationsResolved = () =>
+      vi.mocked(resolveDataTypes).mock.calls.reduce((count, [asts]) => count + asts.length, 0);
+
+    const saved = writeProject(input);
+    expect(saved.diagnostics).toEqual([]);
+    expect(saved.value).not.toBeNull();
+    expect(declarationsResolved()).toBe(2 * input.dataTypes.length);
+
+    vi.clearAllMocks();
+    expect(readProject(saved.value!)).toEqual({ value: input, diagnostics: [] });
+    expect(declarationsResolved()).toBe(input.dataTypes.length);
+  });
+
   it("starts a fresh cache on the next open or save", () => {
     const input = project(1);
     const saved = writeProject(input);
@@ -130,4 +155,59 @@ it("uses the standard base after rejecting stale preserved constants, regardless
   expect(opened.value!.pous.slice(0, 2)).toEqual(input.pous.slice(0, 2));
   expect(opened.value!.pous[2]).not.toBe(base);
   expect(opened.value!.pous[2]).toContain("cap : INT := 2;");
+});
+
+it("surfaces an internal error during XML project validation", () => {
+  const saved = writeProject(project(0));
+  expect(saved.value).not.toBeNull();
+  const defect = new TypeError("internal namespace resolution error");
+  vi.mocked(resolveNamespaces).mockImplementationOnce(() => {
+    throw defect;
+  });
+  expect(() => readProject(saved.value!)).toThrow(defect);
+});
+
+it("surfaces an internal error while checking preserved type source", () => {
+  const input = project(0);
+  input.dataTypes[0] = "// preserved type\nTYPE Count : INT; END_TYPE";
+  const saved = writeProject(input);
+  expect(saved.value).not.toBeNull();
+  const resolve = vi.mocked(resolveNamespaces).getMockImplementation()!;
+  const defect = new RangeError("internal source processing error");
+  vi.mocked(resolveNamespaces).mockImplementation((sources, configuration, lookup) => {
+    if (sources.some((source) => !("body" in source) && source.name.span.line === 2)) throw defect;
+    return resolve(sources, configuration, lookup);
+  });
+  try {
+    expect(() => readProject(saved.value!)).toThrow(defect);
+  } finally {
+    vi.mocked(resolveNamespaces).mockImplementation(resolve);
+  }
+});
+
+it("surfaces an internal error while preparing XML to save", () => {
+  const defect = new TypeError("internal data type parser error");
+  vi.mocked(parseDataType).mockImplementationOnce(() => {
+    throw defect;
+  });
+  expect(() => writeProject(project(0))).toThrow(defect);
+});
+
+it("diagnoses a legacy type's invalid repetition as an initializer error", () => {
+  const saved = writeProject({ ...project(0), dataTypes: [] });
+  expect(saved.value).not.toBeNull();
+  const xml = saved.value!.replace(
+    "<dataTypes/>",
+    '<dataTypes><dataType name="INT"><baseType><array><dimension lower="0" upper="2"/><baseType><INT/></baseType></array></baseType><initialValue><simpleValue value="[true(1)]"/></initialValue></dataType></dataTypes>',
+  );
+  expect(readProject(xml)).toEqual({
+    value: null,
+    diagnostics: [
+      {
+        code: "project.invalid",
+        severity: "error",
+        args: { path: "arrayValue/repetitionValue" },
+      },
+    ],
+  });
 });
