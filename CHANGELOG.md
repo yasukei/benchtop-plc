@@ -20,6 +20,10 @@ Until 1.0.0, any release may break compatibility, including saved project files.
 
 ### Changed
 
+- Update the IEC 61131-3 compliance table with current support for configured
+  programs, aggregate values, enumerated CASE labels and methods. Record
+  unsupported features, comparison precedence and implementation limits.
+
 - Use ports 14273 and 14274 by default for the app and Pages browser test suites.
   Allow overrides with `E2E_PORT` and `E2E_PAGES_PORT` and require
   `PW_REUSE_SERVER=1` to reuse an existing local preview server.
