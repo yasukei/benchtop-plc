@@ -1,4 +1,4 @@
-import type { GlobalScope, Program } from "@benchtop-plc/compiler";
+import { isoDurationParts, type GlobalScope, type Program } from "@benchtop-plc/compiler";
 import type { Diagnostic, TypeTable } from "@benchtop-plc/core";
 import type { ConfigurationStructure } from "./configuration.js";
 import { DataTypeContext, joinDataType, parseType } from "./data-type-text.js";
@@ -198,13 +198,13 @@ function readProgram(
 }
 
 function interval(value: string): boolean {
-  // Fixed, positive ISO 8601 durations only; months/years and variable-triggered tasks are unsupported.
-  const match = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$/.exec(value);
+  // Fixed, positive ISO 8601 durations only.
+  const parts = isoDurationParts(value)?.map(Number);
   return (
-    !!match &&
+    !!parts &&
     !value.endsWith("T") &&
-    match.slice(1).some((part) => Number(part) > 0) &&
-    match.slice(1).every((part) => part === undefined || Number.isFinite(Number(part)))
+    parts.some((part) => part > 0) &&
+    parts.every(Number.isFinite)
   );
 }
 
