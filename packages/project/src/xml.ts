@@ -15,15 +15,17 @@ export interface XmlNode {
   text: string;
 }
 
+export class XmlParseError extends Error {}
+
 export function parseXml(xml: string): XmlNode {
   const parser = new SaxesParser({ xmlns: true });
   const stack: XmlNode[] = [];
   let root: XmlNode | undefined;
   parser.on("error", (error) => {
-    throw error;
+    throw new XmlParseError(error.message, { cause: error });
   });
   parser.on("doctype", () => {
-    throw new Error("DOCTYPE is unsupported");
+    throw new XmlParseError("DOCTYPE is unsupported");
   });
   parser.on("opentag", (tag) => {
     const attributes: Record<string, string> = Object.create(null) as Record<string, string>;
@@ -36,7 +38,7 @@ export function parseXml(xml: string): XmlNode {
     if (stack.length) stack.at(-1)!.children.push(node);
     else root = node;
     stack.push(node);
-    if (stack.length > 128) throw new Error("XML nesting limit");
+    if (stack.length > 128) throw new XmlParseError("XML nesting limit");
   });
   const append = (text: string): void => {
     if (stack.length) stack.at(-1)!.text += text;
@@ -47,7 +49,7 @@ export function parseXml(xml: string): XmlNode {
     stack.pop();
   });
   parser.write(xml).close();
-  if (!root) throw new Error("Missing root");
+  if (!root) throw new XmlParseError("Missing root");
   return root;
 }
 

@@ -1,3 +1,4 @@
+import type { TypeTable } from "@benchtop-plc/core";
 import {
   parsePou,
   NamespaceContext,
@@ -21,7 +22,7 @@ export function generatedIdentifier(base: string, ...sources: string[]): string 
 }
 
 /** Parser results are plain trees. Preserve undefined and non-finite numeric literals too. */
-function copyTree<T>(value: T): T {
+export function copyTree<T>(value: T): T {
   if (Array.isArray(value)) return value.map((item: unknown) => copyTree(item)) as T;
   if (value && typeof value === "object")
     return Object.fromEntries(
@@ -47,32 +48,30 @@ export class ParsingContext {
   readonly pou = cachedParser(parsePou);
   readonly dataType = cachedParser(parseDataType);
   readonly configuration = cachedParser(parseConfiguration);
-  private readonly contextSources = new Map<string, Program | DataTypeDeclaration | null>();
-
-  context(sources: readonly string[]): (Program | DataTypeDeclaration)[] {
-    return sources.flatMap((source) => {
-      if (!this.contextSources.has(source))
-        this.contextSources.set(source, this.pou(source).ast ?? this.dataType(source).ast);
-      const ast = this.contextSources.get(source);
-      return ast ? [ast] : [];
-    });
-  }
 }
 
 /** A stable lookup context can replace accepted sources without rewalking other POUs. */
 export class ProgramContext {
-  readonly lookup: NamespaceContext;
+  readonly lookup = new NamespaceContext([]);
+  // Keep qualified ASTs in this lookup. Read-back uses the same parse cache, with its own lookup.
+  private readonly asts = new Map<string, Program | DataTypeDeclaration | null>();
 
   constructor(
     private readonly parsing: ParsingContext,
     sources: readonly string[],
   ) {
-    const asts = parsing.context(sources);
-    this.lookup = new NamespaceContext([]);
-    sources.forEach((source, index) => {
-      this.lookup.replace(index, parsing.context([source])[0] ?? null);
+    const asts = sources.flatMap((source, index) => {
+      const ast = this.ast(source);
+      this.lookup.replace(index, ast);
+      return ast ? [ast] : [];
     });
     resolveNamespaces(asts, undefined, this.lookup);
+  }
+
+  private ast(source: string): Program | DataTypeDeclaration | null {
+    if (!this.asts.has(source))
+      this.asts.set(source, this.parsing.pou(source).ast ?? this.parsing.dataType(source).ast);
+    return this.asts.get(source)!;
   }
 
   resolve(ast: Program): void {
@@ -80,9 +79,26 @@ export class ProgramContext {
   }
 
   replace(index: number, source: string): void {
-    const ast = this.parsing.context([source])[0] ?? null;
+    const ast = this.ast(source);
     if (ast) this.lookup.withSource(ast, () => resolveNamespaces([ast], undefined, this.lookup));
     // Replacements keep source positions, including holes left by legacy drafts.
     this.lookup.replace(index, ast);
   }
+}
+
+export function interfaceTypes(programs: readonly Program[]): TypeTable {
+  return programs.flatMap((ast) =>
+    ast.kind === "interface"
+      ? [
+          {
+            name: ast.name.name,
+            definition: {
+              kind: "alias" as const,
+              type: { kind: "interface" as const, name: ast.name.key, extends: [] },
+            },
+            initialValue: null,
+          },
+        ]
+      : [],
+  );
 }

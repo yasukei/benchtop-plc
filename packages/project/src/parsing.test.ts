@@ -131,3 +131,39 @@ it("uses the standard base after rejecting stale preserved constants, regardless
   expect(opened.value!.pous[2]).not.toBe(base);
   expect(opened.value!.pous[2]).toContain("cap : INT := 2;");
 });
+
+it("surfaces an internal error during XML project validation", () => {
+  const saved = writeProject(project(0));
+  expect(saved.value).not.toBeNull();
+  const defect = new TypeError("internal namespace resolution error");
+  vi.mocked(resolveNamespaces).mockImplementationOnce(() => {
+    throw defect;
+  });
+  expect(() => readProject(saved.value!)).toThrow(defect);
+});
+
+it("surfaces an internal error while checking preserved type source", () => {
+  const input = project(0);
+  input.dataTypes[0] = "// preserved type\nTYPE Count : INT; END_TYPE";
+  const saved = writeProject(input);
+  expect(saved.value).not.toBeNull();
+  const resolve = vi.mocked(resolveNamespaces).getMockImplementation()!;
+  const defect = new RangeError("internal source processing error");
+  vi.mocked(resolveNamespaces).mockImplementation((sources, configuration, lookup) => {
+    if (sources.some((source) => !("body" in source) && source.name.span.line === 2)) throw defect;
+    return resolve(sources, configuration, lookup);
+  });
+  try {
+    expect(() => readProject(saved.value!)).toThrow(defect);
+  } finally {
+    vi.mocked(resolveNamespaces).mockImplementation(resolve);
+  }
+});
+
+it("surfaces an internal error while preparing XML to save", () => {
+  const defect = new TypeError("internal data type parser error");
+  vi.mocked(parseDataType).mockImplementationOnce(() => {
+    throw defect;
+  });
+  expect(() => writeProject(project(0))).toThrow(defect);
+});

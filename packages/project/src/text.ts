@@ -1,10 +1,17 @@
 import { generatedIdentifier, ParsingContext, ProgramContext } from "./parsing.js";
+import { InvalidRepetitionError } from "./project-errors.js";
 import {
   check,
   lex,
+  resolveNamespaces,
+  type ArrayDeclaration,
   type Declaration,
   type Expression,
   type GlobalScope,
+  type Identifier,
+  type Program,
+  type Subrange,
+  type TypeSyntax,
 } from "@benchtop-plc/compiler";
 import {
   MAX_STRING_LENGTH,
@@ -14,6 +21,7 @@ import {
   enumerationType,
   type Diagnostic,
   type SourceSpan,
+  type TypeDescriptor,
   type TypeTable,
 } from "@benchtop-plc/core";
 import type { ProjectResult, SplitProgram, VariableDeclaration } from "./model.js";
@@ -27,10 +35,7 @@ function offset(source: string, span: SourceSpan, end = false): number {
 }
 
 /** Collect lexical constants without adding inherited variables to standard TC6 elements. */
-function inheritedConstants(
-  ast: import("@benchtop-plc/compiler").Program,
-  context: ProgramContext,
-): Declaration[] {
+function inheritedConstants(ast: Program, context: ProgramContext): Declaration[] {
   const seen = new Set([ast.name.key]);
   const ancestors = (base: string | undefined): Declaration[] => {
     if (!base || seen.has(base)) return [];
@@ -80,9 +85,14 @@ export function splitProgramWithContext(
   if (!result.ast) return { value: null, diagnostics: result.diagnostics };
   const { ast } = result;
   const context =
-    sources instanceof ProgramContext ? sources : new ProgramContext(parsing, sources);
+    sources instanceof ProgramContext
+      ? sources
+      : sources.length
+        ? new ProgramContext(parsing, sources)
+        : undefined;
   // Semantic errors remain exchangeable; only successful lookups change type references.
-  context.resolve(ast);
+  if (context) context.resolve(ast);
+  else resolveNamespaces([ast]);
   if (ast.kind === "interface")
     return {
       value: null,
@@ -90,15 +100,39 @@ export function splitProgramWithContext(
         { code: "project.unsupported", severity: "error", args: { path: "pou/interface-source" } },
       ],
     };
-  const kind = ast.kind;
-  const inherited = inheritedConstants(ast, context);
+  const inherited = context ? inheritedConstants(ast, context) : [];
+  const interfaceError = validateProgramInterface(ast);
+  if (interfaceError) return { value: null, diagnostics: [interfaceError] };
+
+  const body = ast.kind === "class" ? "" : programBody(source, ast, ast.kind, legacyNames);
+  const variables = splitVariables(parsing, source, ast, inherited, types, globals);
+  if (!variables.value) return variables;
+
+  const typeText = new ProgramTypeText(source, ast, inherited, types, globals);
+  const variableTypeError = assignVariableTypes(ast, variables.value, typeText);
+  if (variableTypeError) return { value: null, diagnostics: [variableTypeError] };
+  const resultType = splitReturnType(ast, typeText);
+  if (resultType.value === null) return resultType;
+  return {
+    value: {
+      kind: ast.kind === "class" ? "functionBlock" : ast.kind,
+      name: ast.name.name,
+      ...(resultType.value ? { returnType: resultType.value } : {}),
+      variables: variables.value,
+      body,
+    },
+    diagnostics: [],
+  };
+}
+
+function validateProgramInterface(ast: Program): Diagnostic | undefined {
   const invalidCapacity = (name: string, length: number | undefined): boolean =>
     length !== undefined &&
     (!["STRING", "WSTRING"].includes(name) ||
       !Number.isInteger(length) ||
       length < 1 ||
       length > MAX_STRING_LENGTH);
-  const invalidTypeCapacity = (type: import("@benchtop-plc/compiler").TypeSyntax): boolean =>
+  const invalidTypeCapacity = (type: TypeSyntax): boolean =>
     invalidCapacity(type.typeName.key, type.stringLength) ||
     !!(type.reference && invalidTypeCapacity(type.reference)) ||
     !!(type.array && invalidTypeCapacity(type.array));
@@ -107,10 +141,7 @@ export function splitProgramWithContext(
     !!(ast.resultReference && invalidTypeCapacity(ast.resultReference)) ||
     (ast.resultType && invalidCapacity(ast.resultType.key, ast.resultStringLength))
   )
-    return {
-      value: null,
-      diagnostics: [{ code: "type.invalid-constant", severity: "error", span: ast.span, args: {} }],
-    };
+    return { code: "type.invalid-constant", severity: "error", span: ast.span, args: {} };
 
   const unsupported = ast.sections?.find(
     (section) =>
@@ -118,13 +149,17 @@ export function splitProgramWithContext(
         section.name,
       ),
   )?.name;
-  if (unsupported)
-    return {
-      value: null,
-      diagnostics: [
-        { code: "project.unsupported", severity: "error", args: { path: unsupported } },
-      ],
-    };
+  return unsupported
+    ? { code: "project.unsupported", severity: "error", args: { path: unsupported } }
+    : undefined;
+}
+
+function programBody(
+  source: string,
+  ast: Program,
+  kind: SplitProgram["kind"],
+  legacyNames: boolean,
+): string {
   // Lexer tokens supply boundaries without mistaking keywords inside comments for delimiters.
   const { tokens } = lex(source, legacyNames);
   const endVars = tokens!.filter((token) => token.key === "END_VAR");
@@ -148,11 +183,21 @@ export function splitProgramWithContext(
         program: "END_PROGRAM",
         function: "END_FUNCTION",
         functionBlock: "END_FUNCTION_BLOCK",
-        class: "END_CLASS",
       }[kind],
   )!.span;
+  return source.slice(offset(source, start, true), offset(source, end));
+}
+
+function splitVariables(
+  parsing: ParsingContext,
+  source: string,
+  ast: Program,
+  inherited: Declaration[],
+  types: TypeTable,
+  globals: GlobalScope | undefined,
+): ProjectResult<VariableDeclaration[]> {
   const variables: VariableDeclaration[] = [];
-  for (const declaration of ast.declarations) {
+  for (const [position, declaration] of ast.declarations.entries()) {
     if (declaration.address && declaration.names.length !== 1) {
       const diagnostic: Diagnostic = {
         code: "decl.at-multiple-names",
@@ -168,24 +213,15 @@ export function splitProgramWithContext(
         ? canonicalInitializer(
             source,
             declaration.initializer,
-            [...inherited, ...ast.declarations.slice(0, ast.declarations.indexOf(declaration))],
+            [...inherited, ...ast.declarations.slice(0, position)],
             types,
             globals,
             parsing,
           )
         : undefined;
     } catch (error) {
-      if (!(error instanceof RangeError)) throw error;
-      return {
-        value: null,
-        diagnostics: [
-          {
-            code: "project.invalid",
-            severity: "error",
-            args: { path: "arrayValue/repetitionValue" },
-          },
-        ],
-      };
+      if (!(error instanceof InvalidRepetitionError)) throw error;
+      return { value: null, diagnostics: [error.diagnostic] };
     }
     for (const name of declaration.names) {
       variables.push({
@@ -214,14 +250,88 @@ export function splitProgramWithContext(
       });
     }
   }
-  // Fold inline limits with earlier POU constants in scope. Other semantic errors
-  // must not hide a representable subrange or prevent saving unrelated declarations.
-  const rangeType = (
-    name: import("@benchtop-plc/compiler").Identifier,
-    range:
-      import("@benchtop-plc/compiler").Subrange | import("@benchtop-plc/compiler").ArrayDeclaration,
+  return { value: variables, diagnostics: [] };
+}
+
+function eraseArrayElement(array: ArrayDeclaration): ArrayDeclaration {
+  return {
+    ...array,
+    typeName: { ...array.typeName, name: "INT", key: "INT" },
+    subrange: undefined,
+    stringLength: undefined,
+    reference: undefined,
+    ...(array.array ? { array: eraseArrayElement(array.array) } : {}),
+  };
+}
+
+class ProgramTypeText {
+  constructor(
+    private readonly source: string,
+    private readonly ast: Program,
+    private readonly inherited: Declaration[],
+    private readonly types: TypeTable,
+    private readonly globals: GlobalScope | undefined,
+  ) {}
+
+  private checkRange(
+    name: Identifier,
+    range: ArrayDeclaration | Subrange,
+    key: string,
+    constants: Declaration[],
+  ) {
+    return check(
+      {
+        ...this.ast,
+        kind: "functionBlock",
+        resultType: undefined,
+        resultArray: undefined,
+        resultSubrange: undefined,
+        sections: [],
+        body: [],
+        declarations: [
+          ...constants,
+          {
+            kind: "declaration",
+            names: [{ name: key, key, span: name.span }],
+            typeName: name,
+            ...("dimensions" in range && range.dimensions.includes("*")
+              ? { section: "VAR_IN_OUT" as const }
+              : {}),
+            ...("dimensions" in range ? { array: range } : { subrange: range }),
+            span: range.span,
+          },
+        ],
+      },
+      new Map(),
+      new Map(),
+      new Map(),
+      this.types,
+      new Map(),
+      this.globals,
+    );
+  }
+
+  private restoreArrayText(syntax: ArrayDeclaration, type: TypeDescriptor, before: number): string {
+    const array = arrayType(type, this.types)!;
+    const element = syntax.array
+      ? this.restoreArrayText(syntax.array, array.element, before)
+      : syntax.reference
+        ? `REF_TO ${this.referenceText(syntax.reference, before)}`
+        : normalizeType(syntax.typeName.key) +
+          (syntax.stringLength === undefined ? "" : `[${syntax.stringLength}]`) +
+          (syntax.subrange
+            ? ` (${expressionText(this.source, syntax.subrange.lower.span)}..${expressionText(this.source, syntax.subrange.upper.span)})`
+            : "");
+    return `ARRAY[${array.dimensions.map((d) => (d === "*" ? "*" : `${d.lower}..${d.upper}`)).join(", ")}] OF ${element}`;
+  }
+
+  // Fold limits with earlier constants while leaving unrelated semantic errors exchangeable.
+  rangeType(
+    name: Identifier,
+    range: Subrange | ArrayDeclaration,
     before: number,
-  ): string | undefined => {
+  ): string | undefined {
+    const { ast, inherited, types } = this;
     const names = new Set([
       ast.name.key,
       ...[...inherited, ...ast.declarations].flatMap((declaration) =>
@@ -245,146 +355,71 @@ export function splitProgramWithContext(
       if (declaration.initializer) identifiers(declaration.initializer, needed);
       if (declaration.subrange) identifiers(declaration.subrange, needed);
     }
-    const result = check(
-      {
-        ...ast,
-        kind: "functionBlock",
-        resultType: undefined,
-        resultArray: undefined,
-        resultSubrange: undefined,
-        sections: [],
-        body: [],
-        declarations: [
-          ...included,
-          {
-            kind: "declaration",
-            names: [{ name: key, key, span: name.span }],
-            typeName: name,
-            ...("dimensions" in range && range.dimensions.includes("*")
-              ? { section: "VAR_IN_OUT" as const }
-              : {}),
-            ...("dimensions" in range ? { array: range } : { subrange: range }),
-            span: range.span,
-          },
-        ],
-      },
-      new Map(),
-      new Map(),
-      new Map(),
-      types,
-      new Map(),
-      globals,
-    );
+    const result = this.checkRange(name, range, key, included);
     const descriptor = result.checked?.symbols.at(-1)?.descriptor;
-    // XML readers canonicalize derived names too; source extensions keep declared spelling.
+    // XML readers canonicalize derived names too. Source extensions keep declared spelling.
     if (descriptor) return formatType(descriptor).toUpperCase();
     if ("dimensions" in range && result.diagnostics.some((d) => d.code === "decl.unknown-type")) {
-      // Unknown element names are exchangeable semantic errors; fold only the dimensions.
-      const eraseElement = (
-        array: import("@benchtop-plc/compiler").ArrayDeclaration,
-      ): import("@benchtop-plc/compiler").ArrayDeclaration => ({
-        ...array,
-        typeName: { ...array.typeName, name: "INT", key: "INT" },
-        subrange: undefined,
-        stringLength: undefined,
-        reference: undefined,
-        ...(array.array ? { array: eraseElement(array.array) } : {}),
-      });
-      const folded = check(
-        {
-          ...ast,
-          kind: "functionBlock",
-          resultType: undefined,
-          resultArray: undefined,
-          sections: [],
-          body: [],
-          declarations: [
-            ...included,
-            {
-              kind: "declaration",
-              names: [{ name: key, key, span: name.span }],
-              typeName: name,
-              ...("dimensions" in range && range.dimensions.includes("*")
-                ? { section: "VAR_IN_OUT" as const }
-                : {}),
-              array: eraseElement(range),
-              span: range.span,
-            },
-          ],
-        },
-        new Map(),
-        new Map(),
-        new Map(),
-        types,
-        new Map(),
-        globals,
+      // Unknown element names are exchangeable semantic errors. Fold only the dimensions.
+      const folded = this.checkRange(
+        name,
+        eraseArrayElement(range),
+        key,
+        included,
       ).checked?.symbols.at(-1)?.descriptor;
-      const restore = (
-        syntax: import("@benchtop-plc/compiler").ArrayDeclaration,
-        type: import("@benchtop-plc/core").TypeDescriptor,
-      ): string => {
-        const array = arrayType(type, types)!;
-        const element = syntax.array
-          ? restore(syntax.array, array.element)
-          : syntax.reference
-            ? `REF_TO ${referenceText(syntax.reference, before)}`
-            : normalizeType(syntax.typeName.key) +
-              (syntax.stringLength === undefined ? "" : `[${syntax.stringLength}]`) +
-              (syntax.subrange
-                ? ` (${expressionText(source, syntax.subrange.lower.span)}..${expressionText(source, syntax.subrange.upper.span)})`
-                : "");
-        return `ARRAY[${array.dimensions.map((d) => (d === "*" ? "*" : `${d.lower}..${d.upper}`)).join(", ")}] OF ${element}`;
-      };
-      if (folded) return restore(range, folded);
+      if (folded) return this.restoreArrayText(range, folded, before);
     }
     return undefined;
-  };
-  const referenceText = (
-    syntax: import("@benchtop-plc/compiler").TypeSyntax,
-    before: number,
-  ): string | undefined => {
+  }
+
+  referenceText(syntax: TypeSyntax, before: number): string | undefined {
     if (syntax.reference) {
-      const target = referenceText(syntax.reference, before);
+      const target = this.referenceText(syntax.reference, before);
       return target && `REF_TO ${target}`;
     }
     if (syntax.array || syntax.subrange)
-      return rangeType(syntax.typeName, (syntax.array ?? syntax.subrange)!, before);
+      return this.rangeType(syntax.typeName, (syntax.array ?? syntax.subrange)!, before);
     return (
       normalizeType(syntax.typeName.key) +
       (syntax.stringLength === undefined ? "" : `[${syntax.stringLength}]`)
     );
-  };
+  }
+}
+
+function assignVariableTypes(
+  ast: Program,
+  variables: VariableDeclaration[],
+  typeText: ProgramTypeText,
+): Diagnostic | undefined {
   let index = 0;
   for (const [position, declaration] of ast.declarations.entries()) {
     if (declaration.reference) {
-      const target = referenceText(declaration.reference, position);
+      const target = typeText.referenceText(declaration.reference, position);
       if (!target)
-        return {
-          value: null,
-          diagnostics: [
-            { code: "project.invalid", severity: "error", args: { path: "pointer/baseType" } },
-          ],
-        };
+        return { code: "project.invalid", severity: "error", args: { path: "pointer/baseType" } };
       for (let n = 0; n < declaration.names.length; n++)
         variables[index + n]!.type = `REF_TO ${target}`;
     }
     if (declaration.subrange || declaration.array) {
-      const type = rangeType(
+      const type = typeText.rangeType(
         declaration.typeName,
         (declaration.array ?? declaration.subrange)!,
         position,
       );
-      if (!type)
-        return {
-          value: null,
-          diagnostics: [{ code: "project.invalid", severity: "error", args: { path: "subrange" } }],
-        };
+      if (!type) return { code: "project.invalid", severity: "error", args: { path: "subrange" } };
       for (let n = 0; n < declaration.names.length; n++) variables[index + n]!.type = type;
     }
     index += declaration.names.length;
   }
+  return undefined;
+}
+
+function splitReturnType(
+  ast: Program,
+  typeText: ProgramTypeText,
+): ProjectResult<string | undefined> {
   const referenceResult =
-    ast.resultReference && referenceText(ast.resultReference, ast.declarations.length);
+    ast.resultReference && typeText.referenceText(ast.resultReference, ast.declarations.length);
   if (ast.resultReference && !referenceResult)
     return {
       value: null,
@@ -397,7 +432,7 @@ export function splitProgramWithContext(
     (ast.resultReference
       ? `REF_TO ${referenceResult}`
       : ast.resultSubrange || ast.resultArray
-        ? rangeType(
+        ? typeText.rangeType(
             ast.resultType,
             (ast.resultArray ?? ast.resultSubrange)!,
             ast.declarations.length,
@@ -411,17 +446,7 @@ export function splitProgramWithContext(
         { code: "project.invalid", severity: "error", args: { path: "returnType/subrange" } },
       ],
     };
-  return {
-    value: {
-      kind: ast.kind === "class" ? "functionBlock" : ast.kind,
-      name: ast.name.name,
-      ...(returnType ? { returnType } : {}),
-      variables,
-      body:
-        ast.kind === "class" ? "" : source.slice(offset(source, start, true), offset(source, end)),
-    },
-    diagnostics: [],
-  };
+  return { value: returnType, diagnostics: [] };
 }
 
 /** Add only missing line separators so canonical imports remain stable on repeated exchanges. */
@@ -488,12 +513,9 @@ export function expressionText(source: string, span: SourceSpan): string {
   return source.slice(offset(source, span), offset(source, span, true));
 }
 /** Replace resolved named type sites while leaving bounds and initializer spelling intact. */
-export function qualifiedTypeText(
-  source: string,
-  syntax: import("@benchtop-plc/compiler").TypeSyntax | Declaration,
-): string {
+export function qualifiedTypeText(source: string, syntax: TypeSyntax | Declaration): string {
   const edits: { from: number; to: number; name: string }[] = [];
-  const visit = (type: import("@benchtop-plc/compiler").TypeSyntax): void => {
+  const visit = (type: TypeSyntax): void => {
     if (type.typeName.key.includes("."))
       edits.push({
         from: offset(source, type.typeName.span),
@@ -544,9 +566,9 @@ export function canonicalInitializer(
       `PROGRAM ${generatedIdentifier("Initial", source, ...types.map((type) => type.name))} MOVE(${expressionText(source, item.count.span)}); END_PROGRAM`,
       true,
     ).ast;
-    if (!countAst) throw new RangeError("Invalid repetition expression");
+    if (!countAst) throw new InvalidRepetitionError();
     const statement = countAst.body[0]!;
-    if (statement.kind !== "call") throw new RangeError("Invalid repetition expression");
+    if (statement.kind !== "call") throw new InvalidRepetitionError();
     const countExpression = statement.call.args[0]!;
     // Only count dependencies participate, so unrelated semantic errors remain exchangeable.
     const needed = new Set(
@@ -577,7 +599,7 @@ export function canonicalInitializer(
       count < 0 ||
       count > 10000
     )
-      throw new RangeError("Invalid array repetition");
+      throw new InvalidRepetitionError();
     if (values.length === 1) items.push(`${count}(${values[0]})`);
     else for (let i = 0; i < count; i++) items.push(...values);
   }
