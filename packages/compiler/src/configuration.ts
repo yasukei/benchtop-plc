@@ -3,7 +3,7 @@ import type { CyclicTaskIR, Diagnostic, SourceSpan } from "@benchtop-plc/core";
 import { Parser, startsDeclaration } from "./parser.js";
 import type { Address, Declaration, Expression, Identifier, Program } from "./ast.js";
 import { FrontendError, joinedSpan } from "./diagnostic.js";
-import { exactNumber } from "./exact.js";
+import { exactDuration, exactNumber } from "./exact.js";
 import { lex, isElementaryTypeName } from "./lexer.js";
 import type { Token } from "./lexer.js";
 import { isReservedStandardName } from "./reserved-names.js";
@@ -37,11 +37,35 @@ export interface ImplicitConfiguration {
   instance?: string;
 }
 
-class ConfigurationParser {
+interface ConfigurationSyntax<Task> {
+  name: Identifier;
+  resource: Identifier;
+  globals: { declarations: Declaration[]; sections: Token[][] };
+  resourceGlobals: { declarations: Declaration[]; sections: Token[][] };
+  tasks: Task[];
+  programs: Configuration["programs"];
+  span: SourceSpan;
+}
+
+type TaskParameters = ReadonlyMap<string, Token[]>;
+
+interface ExchangeSyntax {
+  invalid(part: "identifier" | "task-parameter" | "connections"): never;
+}
+
+class ConfigurationParser<Task> {
   private cursor = 0;
   private name?: string;
   readonly diagnostics: Diagnostic[] = [];
-  constructor(private readonly tokens: Token[]) {}
+  constructor(
+    private readonly tokens: Token[],
+    private readonly taskValue: (
+      name: Identifier,
+      parameters: TaskParameters,
+      report: (item: Diagnostic) => void,
+    ) => Task,
+    private readonly exchange?: ExchangeSyntax,
+  ) {}
   private get current(): Token {
     return this.tokens[this.cursor]!;
   }
@@ -64,10 +88,12 @@ class ConfigurationParser {
   }
   private expect(key: string): Token {
     if (this.current.key !== key) {
-      if (key === "END_RESOURCE" && this.at("END_CONFIGURATION")) this.missingEnd(key);
-      if (this.atEof()) {
-        if (key.startsWith("END_")) this.missingEnd(key as `END_${string}`);
-        this.unexpectedEof();
+      if (!this.exchange) {
+        if (key === "END_RESOURCE" && this.at("END_CONFIGURATION")) this.missingEnd(key);
+        if (this.atEof()) {
+          if (key.startsWith("END_")) this.missingEnd(key as `END_${string}`);
+          this.unexpectedEof();
+        }
       }
       throw new FrontendError({
         code: "syntax.expected-token",
@@ -95,10 +121,17 @@ class ConfigurationParser {
       args: { expected },
     });
   }
-  private identifier(allowType = false): Identifier {
+  private identifier(usage: "name" | "type" | "connection" = "name"): Identifier {
     const token = this.current;
-    if (token.kind === "eof") this.unexpectedEof();
-    if (token.kind !== "identifier" && !(allowType && isElementaryTypeName(token.key)))
+    const exchange = usage === "connection" ? undefined : this.exchange;
+    // Exchange previously used a POU name here, including its INTERNAL modifier.
+    if (usage === "name" && token.key === "INTERNAL") exchange?.invalid("identifier");
+    if (
+      token.kind !== "identifier" &&
+      !((usage === "type" || exchange) && isElementaryTypeName(token.key))
+    ) {
+      exchange?.invalid("identifier");
+      if (token.kind === "eof") this.unexpectedEof();
       throw new FrontendError(
         token.kind === "keyword" || token.kind === "boolean"
           ? {
@@ -114,31 +147,38 @@ class ConfigurationParser {
               args: { found: token.text },
             },
       );
+    }
     this.take();
     return { name: token.text, key: token.key, span: token.span };
   }
   private at(key: string): boolean {
     return this.current.key === key;
   }
-  private task(): Configuration["tasks"][number] {
+  private task(): Task {
     this.expect("TASK");
     const name = this.identifier();
     this.expect("(");
     const parameters = new Map<string, Token[]>();
     while (this.current.key !== ")") {
       const parameter = this.identifier();
+      const invalidParameter =
+        parameters.has(parameter.key) ||
+        !["INTERVAL", "PRIORITY", "SINGLE"].includes(parameter.key);
+      if (invalidParameter) this.exchange?.invalid("task-parameter");
       this.expect(":=");
       const values: Token[] = [];
       while (![",", ")"].includes(this.current.key) && this.current.kind !== "eof") {
         // Do not swallow the next parameter when its separating comma is missing.
-        if (this.current.kind === "identifier" && this.tokens[this.cursor + 1]?.key === ":=")
+        if (
+          !this.exchange &&
+          this.current.kind === "identifier" &&
+          this.tokens[this.cursor + 1]?.key === ":="
+        )
           this.expect(",");
         values.push(this.take());
       }
-      if (
-        parameters.has(parameter.key) ||
-        !["INTERVAL", "PRIORITY", "SINGLE"].includes(parameter.key)
-      )
+      if (!values.length) this.exchange?.invalid("task-parameter");
+      if (invalidParameter)
         this.report({
           code: "config.task-parameter",
           severity: "error",
@@ -146,139 +186,87 @@ class ConfigurationParser {
           args: { name: parameter.name },
         });
       parameters.set(parameter.key, values);
-      if (this.current.key !== ",") break;
+      if (!this.at(",")) break;
       this.take();
+      if (this.at(")")) this.exchange?.invalid("task-parameter");
     }
     this.expect(")");
     this.expect(";");
-    const interval = parameters.get("INTERVAL") ?? [];
-    let intervalMs = NaN;
-    if (interval.length === 1 && interval[0]!.kind === "time") {
-      // Calculate exact milliseconds; binary64 must not round a fractional interval into range.
-      const text = interval[0]!.text.split("#")[1]!.replaceAll("_", "");
-      const units: Record<string, bigint> = {
-        d: 86400000000000n,
-        h: 3600000000000n,
-        m: 60000000000n,
-        s: 1000000000n,
-        ms: 1000000n,
-        us: 1000n,
-        ns: 1n,
-      };
-      let n = 0n,
-        d = 1n;
-      try {
-        for (const part of text.matchAll(/([+-]?\d+(?:\.\d+)?)(ms|us|ns|d|h|m|s)/gi)) {
-          const value = exactNumber(part[1]!);
-          n = n * value.d + value.n * units[part[2]!.toLowerCase()]! * d;
-          d *= value.d;
-        }
-        if (!text.startsWith("-") && n > 0n && n % (d * 10000000n) === 0n)
-          intervalMs = Number(n / (d * 1000000n));
-      } catch (error) {
-        if (!(error instanceof RangeError)) throw error;
-      }
-    }
-    if (parameters.has("INTERVAL") === parameters.has("SINGLE"))
-      this.report({ code: "config.task-trigger", severity: "error", span: name.span, args: {} });
-    if (
-      parameters.has("INTERVAL") &&
-      (!Number.isInteger(intervalMs) || intervalMs < 10 || intervalMs > 3600000)
-    )
-      this.report({
-        code: "config.interval",
-        severity: "error",
-        span: interval[0]?.span ?? name.span,
-        args: {},
-      });
-    const priorityTokens = parameters.get("PRIORITY") ?? [];
-    let priority = NaN;
-    if (priorityTokens.length === 1 && priorityTokens[0]!.kind === "integer") {
-      const token = priorityTokens[0]!;
-      try {
-        const value = exactNumber(
-          token.dataType ? token.text.slice(token.text.indexOf("#") + 1) : token.text,
-        );
-        if (value.d === 1n) priority = Number(value.n);
-      } catch (error) {
-        if (!(error instanceof RangeError)) throw error;
-      }
-    }
-    if (!Number.isInteger(priority) || priority < 0 || priority > 65535)
-      this.report({
-        code: "config.priority",
-        severity: "error",
-        span: priorityTokens[0]?.span ?? name.span,
-        args: {},
-      });
-    return {
-      name,
-      priority,
-      ...(parameters.has("INTERVAL") ? { intervalMs } : {}),
-      ...(parameters.has("SINGLE") ? { single: parameters.get("SINGLE")! } : {}),
-    };
+    return this.taskValue(name, parameters, (item) => this.report(item));
   }
-  private globals(): Declaration[] {
+  private globals(): ConfigurationSyntax<Task>["globals"] {
     const declarations: Declaration[] = [];
+    const sections: Token[][] = [];
     while (this.at("VAR_GLOBAL")) {
       this.take();
-      let constant = false,
-        retain = false,
-        nonRetain = false;
-      while (["CONSTANT", "RETAIN", "NON_RETAIN"].includes(this.current.key)) {
-        const qualifier = this.take().key;
-        constant ||= qualifier === "CONSTANT";
-        retain ||= qualifier === "RETAIN";
-        nonRetain ||= qualifier === "NON_RETAIN";
-      }
-      if (retain && nonRetain)
-        this.report({
-          code: "decl.retention-conflict",
-          severity: "error",
-          args: {},
-          span: this.current.span,
-        });
-      if ((retain || nonRetain) && constant)
-        this.report({
-          code: "decl.retention-constant",
-          severity: "error",
-          args: {},
-          span: this.current.span,
-        });
-      while (!this.at("END_VAR") || startsDeclaration(this.tokens[this.cursor + 1])) {
-        if (
-          this.atEof() ||
-          (["END_RESOURCE", "END_CONFIGURATION"].includes(this.current.key) &&
-            !startsDeclaration(this.tokens[this.cursor + 1]))
-        )
-          this.missingEnd("END_VAR");
-        const start = this.cursor;
-        while (
-          !this.at(";") &&
-          !this.atEof() &&
-          (!this.at("END_VAR") || startsDeclaration(this.tokens[this.cursor + 1]))
-        )
-          this.take();
-        const tokens = this.tokens.slice(start, this.cursor);
-        const end = this.expect(";");
-        const parser = new Parser([...tokens, end, { ...end, kind: "eof", key: "", text: "" }]);
-        const declaration = parser.declaration();
-        if (constant) declaration.constant = true;
-        if (retain) declaration.retain = true;
-        if (nonRetain) declaration.nonRetain = true;
-        declarations.push(declaration);
+      const start = this.cursor;
+      if (this.exchange) {
+        // TC6 projects both scopes through its existing POU declaration codec.
+        while (!this.at("END_VAR") && !this.atEof()) this.take();
+      } else {
+        this.globalDeclarations(declarations);
       }
       this.expect("END_VAR");
+      if (this.exchange) sections.push(this.tokens.slice(start, this.cursor));
     }
-    return declarations;
+    return { declarations, sections };
   }
-  parse(): Configuration {
+
+  private globalDeclarations(declarations: Declaration[]): void {
+    let constant = false,
+      retain = false,
+      nonRetain = false;
+    while (["CONSTANT", "RETAIN", "NON_RETAIN"].includes(this.current.key)) {
+      const qualifier = this.take().key;
+      constant ||= qualifier === "CONSTANT";
+      retain ||= qualifier === "RETAIN";
+      nonRetain ||= qualifier === "NON_RETAIN";
+    }
+    if (retain && nonRetain)
+      this.report({
+        code: "decl.retention-conflict",
+        severity: "error",
+        args: {},
+        span: this.current.span,
+      });
+    if ((retain || nonRetain) && constant)
+      this.report({
+        code: "decl.retention-constant",
+        severity: "error",
+        args: {},
+        span: this.current.span,
+      });
+    while (!this.at("END_VAR") || startsDeclaration(this.tokens[this.cursor + 1])) {
+      if (
+        this.atEof() ||
+        (["END_RESOURCE", "END_CONFIGURATION"].includes(this.current.key) &&
+          !startsDeclaration(this.tokens[this.cursor + 1]))
+      )
+        this.missingEnd("END_VAR");
+      const start = this.cursor;
+      while (
+        !this.at(";") &&
+        !this.atEof() &&
+        (!this.at("END_VAR") || startsDeclaration(this.tokens[this.cursor + 1]))
+      )
+        this.take();
+      const tokens = this.tokens.slice(start, this.cursor);
+      const end = this.expect(";");
+      const parser = new Parser([...tokens, end, { ...end, kind: "eof", key: "", text: "" }]);
+      const declaration = parser.declaration();
+      if (constant) declaration.constant = true;
+      if (retain) declaration.retain = true;
+      if (nonRetain) declaration.nonRetain = true;
+      declarations.push(declaration);
+    }
+  }
+  parse(): ConfigurationSyntax<Task> {
     const start = this.expect("CONFIGURATION");
     const name = this.identifier();
     this.name = name.name;
     const globals = this.globals();
-    if (this.atEof()) this.missingEnd("END_CONFIGURATION");
-    if (this.current.key !== "RESOURCE") {
+    if (!this.exchange) {
+      if (this.atEof()) this.missingEnd("END_CONFIGURATION");
       if (["END_CONFIGURATION", "CONFIGURATION"].includes(this.current.key))
         this.error("config.resource-count");
     }
@@ -287,77 +275,33 @@ class ConfigurationParser {
     this.expect("ON");
     this.identifier();
     const resourceGlobals = this.globals();
-    if (this.atEof()) this.missingEnd("END_RESOURCE");
-    if (!this.at("TASK")) this.error("config.task-count");
-    const tasks: Configuration["tasks"] = [];
-    while (this.at("TASK")) tasks.push(this.task());
-    if (tasks.length > 16)
+    if (!this.exchange) {
+      if (this.atEof()) this.missingEnd("END_RESOURCE");
+      if (!this.at("TASK")) this.error("config.task-count");
+    }
+    const tasks: Task[] = [];
+    let extraTask: Token | undefined;
+    while (this.at("TASK")) {
+      if (!this.exchange && tasks.length === 16) extraTask = this.tokens[this.cursor + 1];
+      tasks.push(this.task());
+    }
+    if (extraTask)
       this.report({
         code: "config.task-count",
         severity: "error",
-        span: tasks[16]!.name.span,
+        span: extraTask.span,
         args: {},
       });
     const programs: Configuration["programs"] = [];
-    while (this.at("PROGRAM")) {
-      this.take();
-      const instance = this.identifier();
-      let binding: Identifier | undefined;
-      if (this.at("WITH")) {
-        this.take();
-        binding = this.identifier();
-      }
-      this.expect(":");
-      const type = this.identifier(true);
-      while (this.at(".")) {
-        this.take();
-        const segment = this.identifier(true);
-        type.name += `.${segment.name}`;
-        type.key += `.${segment.key}`;
-        type.span = joinedSpan(type.span, segment.span);
-      }
-      const connections: ProgramConnection[] = [];
-      if (this.at("(")) {
-        this.take();
-        while (true) {
-          const name = this.identifier();
-          const output = this.at("=>");
-          this.expect(output ? "=>" : ":=");
-          let value: Expression | Address;
-          if (this.current.kind === "address") {
-            const token = this.take();
-            value = {
-              text: token.text,
-              ...parseDirectAddress(token.text)!,
-              span: token.span,
-            };
-          } else {
-            // Parse through the shared expression grammar without losing source spans.
-            const parser = new Parser(this.tokens.slice(this.cursor));
-            value = parser.expression();
-            this.cursor += parser.position;
-          }
-          connections.push({ name, output, value });
-          if (!this.at(",")) break;
-          this.take();
-        }
-        this.expect(")");
-      }
-      this.expect(";");
-      if (!binding)
-        this.report({
-          code: "config.missing-task",
-          severity: "error",
-          span: instance.span,
-          args: { name: instance.name },
-        });
-      programs.push({ name: instance, type, task: binding, connections });
+    while (this.at("PROGRAM") || (this.exchange && this.at("TASK"))) {
+      if (this.at("TASK")) tasks.push(this.task());
+      else programs.push(this.program());
     }
-    if (this.current.key === "TASK") this.error("config.task-count");
+    if (this.at("TASK")) this.error("config.task-count");
     this.expect("END_RESOURCE");
-    if (this.current.key === "RESOURCE") this.error("config.resource-count");
+    if (!this.exchange && this.at("RESOURCE")) this.error("config.resource-count");
     const end = this.expect("END_CONFIGURATION");
-    if (this.current.key === "CONFIGURATION") this.error("config.configuration-count");
+    if (!this.exchange && this.at("CONFIGURATION")) this.error("config.configuration-count");
     this.expect("");
     return {
       name,
@@ -369,18 +313,136 @@ class ConfigurationParser {
       span: joinedSpan(start.span, end.span),
     };
   }
+
+  private program(): Configuration["programs"][number] {
+    this.take();
+    const instance = this.identifier();
+    let binding: Identifier | undefined;
+    if (this.at("WITH")) {
+      this.take();
+      binding = this.identifier();
+    }
+    this.expect(":");
+    const type = this.identifier("type");
+    while (this.at(".")) {
+      this.take();
+      const segment = this.identifier("type");
+      type.name += `.${segment.name}`;
+      type.key += `.${segment.key}`;
+      type.span = joinedSpan(type.span, segment.span);
+    }
+    const connections = this.at("(") ? this.connections() : [];
+    this.expect(";");
+    if (!binding && !this.exchange)
+      this.report({
+        code: "config.missing-task",
+        severity: "error",
+        span: instance.span,
+        args: { name: instance.name },
+      });
+    return { name: instance, type, task: binding, connections };
+  }
+
+  private connections(): ProgramConnection[] {
+    try {
+      this.expect("(");
+      const connections: ProgramConnection[] = [];
+      while (true) {
+        const name = this.identifier("connection");
+        const output = this.at("=>");
+        this.expect(output ? "=>" : ":=");
+        let value: Expression | Address;
+        if (this.current.kind === "address") {
+          const token = this.take();
+          value = {
+            text: token.text,
+            ...parseDirectAddress(token.text)!,
+            span: token.span,
+          };
+        } else {
+          // Parse through the shared expression grammar without losing source spans.
+          const parser = new Parser(this.tokens.slice(this.cursor));
+          value = parser.expression();
+          this.cursor += parser.position;
+        }
+        connections.push({ name, output, value });
+        if (!this.at(",")) break;
+        this.take();
+      }
+      this.expect(")");
+      return connections;
+    } catch (error) {
+      if (error instanceof FrontendError) this.exchange?.invalid("connections");
+      throw error;
+    }
+  }
 }
 
-export function parseConfiguration(
+function executableTask(
+  name: Identifier,
+  parameters: TaskParameters,
+  report: (diagnostic: Diagnostic) => void,
+): Configuration["tasks"][number] {
+  const interval = parameters.get("INTERVAL") ?? [];
+  let intervalMs = NaN;
+  if (interval.length === 1 && interval[0]!.kind === "time") {
+    // Exact arithmetic keeps fractional intervals from rounding into range.
+    try {
+      const { n, d } = exactDuration(interval[0]!.text);
+      if (n > 0n && n % (d * 10000000n) === 0n) intervalMs = Number(n / (d * 1000000n));
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+    }
+  }
+  if (parameters.has("INTERVAL") === parameters.has("SINGLE"))
+    report({ code: "config.task-trigger", severity: "error", span: name.span, args: {} });
+  if (
+    parameters.has("INTERVAL") &&
+    (!Number.isInteger(intervalMs) || intervalMs < 10 || intervalMs > 3600000)
+  )
+    report({
+      code: "config.interval",
+      severity: "error",
+      span: interval[0]?.span ?? name.span,
+      args: {},
+    });
+  const priorityTokens = parameters.get("PRIORITY") ?? [];
+  let priority = NaN;
+  if (priorityTokens.length === 1 && priorityTokens[0]!.kind === "integer") {
+    const token = priorityTokens[0]!;
+    try {
+      const value = exactNumber(
+        token.dataType ? token.text.slice(token.text.indexOf("#") + 1) : token.text,
+      );
+      if (value.d === 1n) priority = Number(value.n);
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+    }
+  }
+  if (!Number.isInteger(priority) || priority < 0 || priority > 65535)
+    report({
+      code: "config.priority",
+      severity: "error",
+      span: priorityTokens[0]?.span ?? name.span,
+      args: {},
+    });
+  return {
+    name,
+    priority,
+    ...(parameters.has("INTERVAL") ? { intervalMs } : {}),
+    ...(parameters.has("SINGLE") ? { single: parameters.get("SINGLE")! } : {}),
+  };
+}
+
+function parseConfigurationSource<Task>(
   source: string,
-  legacyNames = false,
-): {
-  ast?: Configuration;
-  diagnostics: Diagnostic[];
-} {
+  legacyNames: boolean,
+  task: (name: Identifier, parameters: TaskParameters, report: (item: Diagnostic) => void) => Task,
+  exchange?: ExchangeSyntax,
+): { ast?: ConfigurationSyntax<Task>; diagnostics: Diagnostic[] } {
   const scanned = lex(source, legacyNames);
   if (!scanned.tokens) return { diagnostics: scanned.diagnostics };
-  const parser = new ConfigurationParser(scanned.tokens);
+  const parser = new ConfigurationParser(scanned.tokens, task, exchange);
   try {
     return { ast: parser.parse(), diagnostics: parser.diagnostics };
   } catch (error) {
@@ -389,10 +451,39 @@ export function parseConfiguration(
     return {
       diagnostics: [
         ...parser.diagnostics,
-        { ...error.diagnostic, ...(header?.kind === "identifier" ? { pou: header.text } : {}) },
+        {
+          ...error.diagnostic,
+          ...(!exchange && header?.kind === "identifier" ? { pou: header.text } : {}),
+        },
       ],
     };
   }
+}
+
+export function parseConfiguration(
+  source: string,
+  legacyNames = false,
+): { ast?: Configuration; diagnostics: Diagnostic[] } {
+  const { ast, diagnostics } = parseConfigurationSource(source, legacyNames, executableTask);
+  if (!ast) return { diagnostics };
+  return {
+    ast: {
+      ...ast,
+      globals: ast.globals.declarations,
+      resourceGlobals: ast.resourceGlobals.declarations,
+    },
+    diagnostics,
+  };
+}
+
+/** Read configuration syntax for draft exchange, with task values supplied by the codec. */
+export function parseConfigurationForExchange<Task>(
+  source: string,
+  legacyNames: boolean,
+  task: (name: Identifier, parameters: TaskParameters) => Task,
+  invalid: ExchangeSyntax["invalid"],
+) {
+  return parseConfigurationSource(source, legacyNames, task, { invalid });
 }
 
 export function checkConfiguration(

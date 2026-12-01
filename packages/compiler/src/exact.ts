@@ -148,9 +148,8 @@ export function defaultType(value: Exact): DataType {
   return "LREAL";
 }
 
-/** Lexer-validated durations are evaluated exactly before materializing ms or ns. */
-export function timeLiteral(text: string): number | string {
-  const long = /^(LT|LTIME)#/i.test(text);
+/** Read a lexer-validated TIME or LTIME literal as a fraction of a nanosecond. */
+export function exactDuration(text: string): Exact {
   const duration = text.slice(text.indexOf("#") + 1);
   const units: Record<string, bigint> = {
     d: 86400000000000n,
@@ -170,9 +169,41 @@ export function timeLiteral(text: string): number | string {
     );
   }
   if (duration.startsWith("-")) value.n = -value.n;
-  if (!long) value.d *= 1000000n;
+  return value;
+}
+
+/** Validate the scalar range without truncating fractional TIME values. */
+export function checkedTimeDuration(text: string): Exact {
+  const value = exactDuration(text);
+  const long = /^(LT|LTIME)#/i.test(text);
+  const scale = long ? value.d : value.d * 1000000n;
   const [min, max] = integerRanges[long ? "LTIME" : "TIME"].map(BigInt) as [bigint, bigint];
-  if ((long && value.n % value.d !== 0n) || value.n < min * value.d || value.n > max * value.d)
+  if ((long && value.n % scale !== 0n) || value.n < min * scale || value.n > max * scale)
     throw new RangeError("TIME literal out of range");
-  return long ? (value.n / value.d).toString() : Number(value.n / value.d);
+  return value;
+}
+
+/** Materialize a lexer-validated duration in the scalar type's units. */
+export function timeLiteral(text: string): number | string {
+  const { n, d } = checkedTimeDuration(text);
+  return /^(LT|LTIME)#/i.test(text) ? (n / d).toString() : Number(n / (d * 1000000n));
+}
+
+/** Read the fixed-unit ISO 8601 duration subset used by TC6. */
+export function isoDurationParts(text: string): readonly [string, string, string, string] | null {
+  const match = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$/.exec(text);
+  return match ? [match[1] ?? "0", match[2] ?? "0", match[3] ?? "0", match[4] ?? "0"] : null;
+}
+
+export function isoDurationNanoseconds(text: string): bigint {
+  const parts = isoDurationParts(text);
+  if (!parts) throw new RangeError("Invalid ISO duration");
+  const [days, hours, minutes, secondsText] = parts;
+  const [seconds = "0", fraction = ""] = secondsText.split(".");
+  if (/[1-9]/.test(fraction.slice(9))) throw new RangeError("Fractional nanoseconds");
+  return (
+    (BigInt(days) * 86400n + BigInt(hours) * 3600n + BigInt(minutes) * 60n + BigInt(seconds)) *
+      1000000000n +
+    BigInt(fraction.slice(0, 9).padEnd(9, "0"))
+  );
 }

@@ -23,7 +23,8 @@ export { lower } from "./lower.js";
 
 export { resolveDataTypes } from "./data-types.js";
 
-export { parseConfiguration } from "./configuration.js";
+export { parseConfiguration, parseConfigurationForExchange } from "./configuration.js";
 export type { Configuration, ImplicitConfiguration } from "./configuration.js";
 
 export { resolveNamespaces, NamespaceContext } from "./namespaces.js";
+export { checkedTimeDuration, isoDurationNanoseconds, isoDurationParts } from "./exact.js";
